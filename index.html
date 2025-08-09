@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>SoleMeme5 — Live Dashboard</title>
+<link rel="stylesheet" href="styles.css">
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">⚡ SoleMeme5</div>
+  <div class="controls">
+    <label class="muted">Refresh</label>
+    <select id="refreshSelect"><option value="5000">5s</option><option value="10000" selected>10s</option><option value="30000">30s</option></select>
+    <button id="notifyBtn" class="btn">Enable Notifications</button>
+  </div>
+</header>
+
+<main class="container">
+  <section class="hero">
+    <h1>Top 30 Meme Coin Movers — Solana</h1>
+    <p class="muted">Source: DexScreener • Quick Trade via Jupiter • Mobile friendly</p>
+  </section>
+
+  <div class="layout">
+    <section class="table-wrap card">
+      <table id="moversTable" aria-live="polite">
+        <thead><tr><th>#</th><th>Name</th><th>Symbol</th><th>Price</th><th>1h%</th><th>24h%</th><th>Trade</th></tr></thead>
+        <tbody id="tokenTable"><tr><td colspan="7">Loading…</td></tr></tbody>
+      </table>
+    </section>
+
+    <aside class="sidepanel card">
+      <div id="twitterPanel">
+        <h3>Twitter Feed</h3>
+        <div id="tokenFeedPlaceholder" class="muted">Click a token to load its Twitter feed.</div>
+      </div>
+      <div id="strategyPanel" style="margin-top:12px">
+        <h4>Quick Strategy</h4>
+        <ul>
+          <li>1h change: 20%–50%</li>
+          <li>24h change: &lt;100%</li>
+          <li>Liquidity &gt; $100k</li>
+          <li>Confirm social hype</li>
+        </ul>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Chart modal -->
+  <div id="chartModal" class="modal hidden" aria-hidden="true">
+    <div class="modal-content card">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <h3 id="modalTitle"></h3>
+        <button id="closeModal" class="btn small">Close</button>
+      </div>
+      <canvas id="priceChart" width="800" height="350"></canvas>
+      <p id="modalNote" class="muted"></p>
+    </div>
+  </div>
+</main>
+
+<footer class="footer">Built for NogGambleNoFuture • No passkey</footer>
+
+<audio id="alertSound" src="assets/alert.mp3" preload="auto"></audio>
+
+<script>
+// Config
+const DEX_URL = 'https://api.dexscreener.com/latest/dex/pairs/solana';
+const TOP_N = 30;
+let REFRESH_MS = 10000;
+
+// State
+let prevPrices = {};
+let priceHistory = {}; // id -> recent prices array
+let refreshTimer = null;
+
+// Helpers
+const $ = id => document.getElementById(id);
+function fmt(n){ if(n===null||n===undefined) return '-'; if(n>1e6) return (n/1e6).toFixed(1)+'M'; if(n>1e3) return (n/1e3).toFixed(1)+'k'; return Number(n).toLocaleString(); }
+function escapeHtml(s){ return (s||'').toString().replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+// Fetch DexScreener data (CORS-friendly)
+async function fetchDex(){
+  try{
+    const r = await fetch(DEX_URL);
+    if(!r.ok) throw new Error('Dex fetch failed: '+r.status);
+    const j = await r.json();
+    return j.pairs || [];
+  }catch(e){
+    console.error(e);
+    return [];
+  }
+}
+
+// Build table row
+function makeRow(item, idx){
+  const id = item.pairAddress || item.pair || (item.baseToken && item.baseToken.address) || item.id || item.name || ('p'+idx);
+  const price = Number(item.priceUsd || item.price) || 0;
+  const ch1 = Number(item.priceChange?.h1 || item.change?.h1 || 0);
+  const ch24 = Number(item.priceChange?.h24 || item.change?.h24 || 0);
+  const name = item.baseToken?.name || item.name || '';
+  const sym = item.baseToken?.symbol || item.symbol || '';
+  const tr = document.createElement('tr');
+  tr.dataset.id = id;
+  tr.innerHTML = `
+    <td>${idx+1}</td>
+    <td>${escapeHtml(name)}</td>
+    <td>${escapeHtml(sym)}</td>
+    <td>$${price.toFixed(6)}</td>
+    <td style="color:${ch1>=0? '#7cffb2':'#ff7b7b'}">${ch1.toFixed(2)}%</td>
+    <td style="color:${ch24>=0? '#7cffb2':'#ff7b7b'}">${ch24.toFixed(2)}%</td>
+    <td><button class="btn trade-btn" data-addr="${item.baseToken?.address||''}">Trade</button></td>
+  `;
+
+  // price history for sparkline / chart
+  if(!priceHistory[id]) priceHistory[id]=[];
+  priceHistory[id].push(price);
+  if(priceHistory[id].length>120) priceHistory[id].shift();
+
+  // change highlight vs prev
+  const prev = prevPrices[id];
+  if(prev !== undefined){
+    if(price > prev) { tr.classList.add('flash-green'); setTimeout(()=>tr.classList.remove('flash-green'),2000); playAlert(); }
+    else if(price < prev) { tr.classList.add('flash-red'); setTimeout(()=>tr.classList.remove('flash-red'),2000); }
+  }
+  prevPrices[id]=price;
+
+  // click to open chart and load twitter
+  tr.addEventListener('click',(e)=>{
+    if(e.target && e.target.classList && e.target.classList.contains('trade-btn')) return;
+    openChartModal(id, item);
+    loadTokenTwitter(item);
+  });
+
+  // trade button
+  tr.querySelector('.trade-btn').addEventListener('click',(e)=>{
+    e.stopPropagation();
+    const addr = e.target.dataset.addr;
+    if(!addr) return alert('Token address not available for trade');
+    window.open('https://jup.ag/swap/SOL-'+addr,'_blank');
+  });
+
+  return tr;
+}
+
+// Update table once
+async function refreshOnce(){
+  const pairs = await fetchDex();
+  if(!pairs.length){
+    $('tokenTable').innerHTML = '<tr><td colspan="7">Data unavailable — try again later.</td></tr>';
+    return;
+  }
+  // sort by absolute 1h change descending
+  pairs.sort((a,b)=> Math.abs(Number(b.priceChange?.h1||b.change?.h1||0)) - Math.abs(Number(a.priceChange?.h1||a.change?.h1||0)));
+  const top = pairs.slice(0, TOP_N);
+  const tbody = $('tokenTable');
+  tbody.innerHTML='';
+  top.forEach((p,i)=> tbody.appendChild(makeRow(p,i)));
+}
+
+// Chart modal
+let _chart=null;
+function openChartModal(id, item){
+  const modal = $('chartModal');
+  const title = $('modalTitle');
+  const note = $('modalNote');
+  title.textContent = (item.baseToken?.symbol||item.symbol||'') + ' — Recent';
+  note.textContent = 'Chart built from client-side recent prices.';
+  const ctx = document.getElementById('priceChart').getContext('2d');
+  const data = priceHistory[id] && priceHistory[id].length ? priceHistory[id] : [item.priceUsd||item.price||0];
+  const labels = data.map((_,i)=>i);
+  if(_chart) _chart.destroy();
+  _chart = new Chart(ctx, { type:'line', data:{ labels, datasets:[{ label:'Price', data, borderColor:'#00ffd1', backgroundColor:'rgba(0,255,209,0.06)', tension:0.25 }]}, options:{responsive:true, maintainAspectRatio:false, scales:{x:{display:false}}} });
+  modal.classList.remove('hidden'); modal.setAttribute('aria-hidden','false');
+}
+
+// load twitter feed for token if handle known (basic mapping)
+const TOKEN_TWITTER = {"BONK":"bonk_inu","PEPE":"pepecoin","SHIB":"Shibtoken","DOGE":"dogecoin","FLOKI":"RealFlokiInu"};
+function loadTokenTwitter(item){
+  const sym = (item.baseToken?.symbol || item.symbol || '').toUpperCase();
+  const handle = TOKEN_TWITTER[sym];
+  const placeholder = $('tokenFeedPlaceholder');
+  if(!handle){ placeholder.innerHTML = '<div class="muted">No Twitter handle found for this token.</div>'; return; }
+  placeholder.innerHTML = `<a class="twitter-timeline" data-height="400" href="https://twitter.com/${handle}">Tweets by ${handle}</a>`;
+  // reload widgets
+  if(window.twttr && window.twttr.widgets) try{ window.twttr.widgets.load(); }catch(e){}
+}
+
+// Alerts
+function playAlert(){ try{ const s=$('alertSound'); s.currentTime=0; s.play(); }catch(e){} }
+function enableNotifications(){
+  if(!("Notification" in window)) return alert('Notifications not supported');
+  Notification.requestPermission().then(p=>{ if(p==='granted') alert('Notifications enabled'); else alert('Notifications blocked'); });
+}
+
+// UI wiring
+document.addEventListener('DOMContentLoaded', ()=>{
+  $('closeModal').addEventListener('click', ()=>{ $('chartModal').classList.add('hidden'); $('chartModal').setAttribute('aria-hidden','true'); if(_chart) _chart.destroy(); });
+  $('refreshSelect').addEventListener('change',(e)=>{ REFRESH_MS = Number(e.target.value); clearInterval(refreshTimer); refreshOnce(); refreshTimer = setInterval(refreshOnce, REFRESH_MS); });
+  $('notifyBtn').addEventListener('click', enableNotifications);
+
+  // initial load
+  refreshOnce();
+  refreshTimer = setInterval(refreshOnce, REFRESH_MS);
+});
+
+</script>
+
+<style>
+/* basic styles embedded to keep single-file friendly */
+:root{--bg:#071022;--card:#0f1720;--muted:#9aa4b2}
+body{margin:0;font-family:Inter,system-ui,Segoe UI,Roboto,Arial;background:var(--bg);color:#e6eef6}
+.topbar{display:flex;justify-content:space-between;align-items:center;padding:10px 14px;background:linear-gradient(90deg,#071022,#0b1320);position:sticky;top:0;z-index:10}
+.brand{font-weight:700}
+.controls{display:flex;gap:8px;align-items:center}
+.container{padding:14px}
+.hero h1{margin:0;font-size:18px}
+.layout{display:flex;gap:12px;margin-top:12px}
+.table-wrap{flex:1}
+.card{background:var(--card);padding:10px;border-radius:8px;box-shadow:0 4px 18px rgba(2,6,23,0.6)}
+table{width:100%;border-collapse:collapse;color:#e6eef6}
+th,td{padding:8px;border-bottom:1px solid rgba(255,255,255,0.03);font-size:13px}
+th{color:var(--muted);text-align:left}
+.sidepanel{width:340px;display:flex;flex-direction:column;gap:10px}
+.muted{color:var(--muted);font-size:13px}
+.footer{padding:10px;color:var(--muted);text-align:center;margin-top:12px;font-size:13px}
+.modal{position:fixed;left:0;top:0;width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:rgba(3,7,12,0.6)}
+.modal.hidden{display:none}
+.modal-content{max-width:960px;width:95%}
+.flash-green{animation:flashGreen 1s ease-in-out 0s 1;box-shadow:0 0 12px rgba(0,255,150,0.12)}
+@keyframes flashGreen{0%{box-shadow:0 0 0 rgba(0,255,150,0)}50%{box-shadow:0 0 20px rgba(0,255,150,0.4)}100%{box-shadow:0 0 0 rgba(0,255,150,0)}}
+.flash-red{animation:flashRed 1s ease-in-out 0s 1;box-shadow:0 0 12px rgba(255,80,80,0.12)}
+@keyframes flashRed{0%{box-shadow:0 0 0 rgba(255,80,80,0)}50%{box-shadow:0 0 20px rgba(255,80,80,0.4)}100%{box-shadow:0 0 0 rgba(255,80,80,0)}}
+.btn{background:#122233;color:#e6eef6;border:1px solid #274155;padding:6px 10px;border-radius:6px;cursor:pointer}
+.trade-btn{background:linear-gradient(90deg,#00ffb3,#00d1ff);color:#001820;padding:6px 10px;border-radius:6px;border:none;cursor:pointer}
+@media (max-width:900px){.layout{flex-direction:column}.sidepanel{width:100%}table, thead, tbody, th, td, tr {display:block}thead tr{position:absolute;left:-9999px;top:-9999px}tr{margin:0 0 8px 0;border-radius:8px;overflow:hidden}td{border:none;position:relative;padding-left:50%}td:before{position:absolute;left:12px;top:8px;width:45%;white-space:nowrap;font-weight:700;color:var(--muted)}td:nth-of-type(1):before{content:"#"}td:nth-of-type(2):before{content:"Name"}td:nth-of-type(3):before{content:"Sym"}td:nth-of-type(4):before{content:"Price"}td:nth-of-type(5):before{content:"1h%"}td:nth-of-type(6):before{content:"24h%"}td:nth-of-type(7):before{content:"Trade"}}
+</style>
+</body>
+</html>
